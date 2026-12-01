@@ -612,31 +612,73 @@ async function submitMessage(event) {
   if (!message || state.submitting || (state.threadId && !state.session)) return;
   state.submitting = true;
   updateComposer();
-  const threadId = state.threadId;
+  const threadId = state.threadId || crypto.randomUUID();
   const version = state.selectionVersion;
-  const payload = { mode: state.mode, message, auto_split: $("auto-split").checked };
-  if (threadId) payload.thread_id = threadId;
+  const payload = {
+    threadId, runId: crypto.randomUUID(),
+    messages: [{ id: crypto.randomUUID(), role: "user", content: message }],
+    forwardedProps: { mode: state.mode, auto_split: $("auto-split").checked },
+  };
+  let started = false;
+  let finished = false;
   clearError();
   try {
-    const created = await request("/tasks", {
+    const response = await fetch("/ag-ui", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
       body: JSON.stringify(payload),
     });
-    if (version === state.selectionVersion) {
-      $("message").value = "";
-      resizeComposer();
-      state.threadId = created.thread_id;
-      state.selectionVersion += 1;
-      localStorage.setItem("agent.activeThread", created.thread_id);
+    if (!response.ok) {
+      const body = await response.json();
+      throw new Error(typeof body.detail === "string" ? body.detail : `请求失败（HTTP ${response.status}）`);
     }
-    await refresh();
+    if (!response.body) throw new Error("服务器未返回事件流");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      buffer = buffer.replace(/\r\n/g, "\n");
+      let end;
+      while ((end = buffer.indexOf("\n\n")) !== -1) {
+        const frame = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const data = frame.split("\n").filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+        if (!data) continue;
+        const item = JSON.parse(data);
+        if (item.type === "RUN_STARTED" && !started) {
+          started = true;
+          if (version === state.selectionVersion) {
+            $("message").value = "";
+            resizeComposer();
+            state.threadId = threadId;
+            state.selectionVersion += 1;
+            localStorage.setItem("agent.activeThread", threadId);
+          }
+          await refresh();
+          state.submitting = false;
+          updateComposer();
+        } else if (item.type === "RUN_ERROR") {
+          finished = true;
+          throw new Error(item.message || "任务执行失败");
+        } else if (item.type === "RUN_FINISHED") {
+          finished = true;
+          await refresh();
+        }
+      }
+      if (done) break;
+    }
+    if (!finished) throw new Error("事件流意外中断，请检查任务状态");
   } catch (error) {
     showError(`提交失败：${error.message}。若网络中断，请先检查会话列表，避免重复提交。`);
     await refresh();
   } finally {
-    state.submitting = false;
-    updateComposer();
+    if (!started) {
+      state.submitting = false;
+      updateComposer();
+    }
   }
 }
 

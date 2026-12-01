@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 
 from pydantic import ValidationError
+from psycopg.errors import UniqueViolation
 
 from app.agent import build_graph, execute_tool, model_loop, run_agent, run_decomposition
 from app.main import SubmitRequest, api
@@ -137,6 +138,78 @@ class AgentGraphTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 202)
         self.assertTrue(enqueue.call_args.kwargs["args"][-1])
+
+    @patch("app.main.get_task")
+    @patch("app.main.create_task")
+    @patch("app.main.run_contract_agent.apply_async")
+    def test_agui_stream_uses_task_queue_and_returns_contract_result(self, enqueue, create, get_task):
+        get_task.return_value = {
+            "status": "SUCCESS", "progress": 100, "current_step": "完成",
+            "result_json": {"mode": "contract", "report": "报告", "risks": ["风险"]},
+        }
+        response = TestClient(api).post("/ag-ui", json={
+            "threadId": "thread-1", "runId": "run-1",
+            "messages": [{"id": "m", "role": "user", "content": "合同"}],
+            "forwardedProps": {"mode": "contract", "auto_split": True},
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.headers["content-type"].startswith("text/event-stream"))
+        events = [json.loads(frame[6:]) for frame in response.text.strip().split("\n\n")]
+        self.assertEqual([event["type"] for event in events], [
+            "RUN_STARTED", "CUSTOM", "CUSTOM", "TEXT_MESSAGE_START",
+            "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "RUN_FINISHED",
+        ])
+        self.assertEqual(events[2]["value"]["risks"], ["风险"])
+        self.assertEqual(events[4]["delta"], "报告")
+        self.assertEqual(create.call_args.kwargs, {"new_session": True, "ensure_session": True})
+        self.assertEqual(enqueue.call_args.kwargs["args"], ["run-1", "thread-1", "合同", "contract", True])
+
+    @patch("app.main.get_task")
+    @patch("app.main.create_task")
+    @patch("app.main.run_contract_agent.apply_async")
+    def test_agui_failure_is_terminal_event(self, enqueue, create, get_task):
+        get_task.return_value = {
+            "status": "FAILURE", "progress": 20, "current_step": "失败", "error": "模型失败",
+        }
+        response = TestClient(api).post("/ag-ui", json={
+            "threadId": "t", "runId": "r", "messages": [{"role": "user", "content": "你好"}],
+        })
+        events = [json.loads(frame[6:]) for frame in response.text.strip().split("\n\n")]
+        self.assertEqual(events[-1], {"type": "RUN_ERROR", "message": "模型失败"})
+        self.assertNotIn("RUN_FINISHED", [event["type"] for event in events])
+
+    @patch("app.main.asyncio.sleep")
+    @patch("app.main.get_task")
+    @patch("app.main.create_task")
+    @patch("app.main.run_contract_agent.apply_async")
+    def test_agui_reports_progress_until_chat_completion(self, enqueue, create, get_task, sleep):
+        get_task.side_effect = [
+            {"status": "QUEUED", "progress": 0, "current_step": "排队"},
+            {"status": "RUNNING", "progress": 20, "current_step": "执行"},
+            {"status": "SUCCESS", "progress": 100, "current_step": "完成",
+             "result_json": {"mode": "chat", "answer": "你好"}},
+        ]
+        response = TestClient(api).post("/ag-ui", json={
+            "threadId": "t", "runId": "r", "messages": [{"role": "user", "content": "你好"}],
+        })
+        events = [json.loads(frame[6:]) for frame in response.text.strip().split("\n\n")]
+        self.assertEqual([e["value"]["status"] for e in events if e["type"] == "CUSTOM"],
+                         ["QUEUED", "RUNNING", "SUCCESS"])
+        self.assertEqual(next(e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT"), "你好")
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+
+    @patch("app.main.create_task")
+    def test_agui_rejects_unsupported_input_and_duplicate_run(self, create):
+        client = TestClient(api)
+        payload = {"threadId": "t", "runId": "r", "messages": [{"role": "user", "content": "你好"}]}
+        for field, value in (("tools", [{"name": "x"}]), ("context", [{"description": "x", "value": "y"}]),
+                             ("state", {"x": 1}), ("resume", [{"id": "x"}])):
+            with self.subTest(field=field):
+                self.assertEqual(client.post("/ag-ui", json={**payload, field: value}).status_code, 422)
+        self.assertEqual(client.post("/ag-ui", json={**payload, "messages": []}).status_code, 422)
+        create.assert_not_called()
+        create.side_effect = UniqueViolation()
+        self.assertEqual(client.post("/ag-ui", json=payload).status_code, 409)
 
     def test_decomposition_runs_subtasks_in_parallel_then_summarizes(self):
         barrier = threading.Barrier(2)

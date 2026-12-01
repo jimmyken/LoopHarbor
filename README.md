@@ -160,6 +160,27 @@ curl -fsS "http://localhost:8000/tasks/$TASK2"
 
 API 请求中可添加 `"auto_split": true`，为该轮启用任务拆分 Skill；省略时为 `false`。返回的 `task_id` 仍代表整个请求，查询方式和结果格式不变。
 
+### AG-UI 事件接口
+
+`POST /ag-ui` 接受 AG-UI `RunAgentInput` 并以 `text/event-stream` 返回事件。现有 Web 工作台通过此接口提交消息；`/tasks` 等原接口仍然可用。
+
+```bash
+curl -N -X POST http://localhost:8000/ag-ui \
+  -H 'Content-Type: application/json' -H 'Accept: text/event-stream' \
+  -d '{
+    "threadId": "example-thread",
+    "runId": "example-run-1",
+    "messages": [{"id": "message-1", "role": "user", "content": "你好"}],
+    "forwardedProps": {"mode": "chat", "auto_split": false}
+  }'
+```
+
+`threadId` 是持久化会话 ID；首次自动创建，后续请求沿用，同一会话的模式不可更改。`runId` 是全局唯一的任务 ID，重复使用返回 409；两者长度均为 1–128。最后一条消息必须是非空纯文本用户消息。历史上下文以服务端数据库和 LangGraph 检查点为准，`messages` 中较早的消息不会被导入或替代服务端记忆。`forwardedProps.mode` 默认为 `chat`，也可设为 `contract`；`auto_split` 默认关闭。
+
+流包含 `RUN_STARTED`、自定义 `loopharbor.task_status` 状态变化、回答的 `TEXT_MESSAGE_START`/`TEXT_MESSAGE_CONTENT`/`TEXT_MESSAGE_END` 和 `RUN_FINISHED`；失败以 `RUN_ERROR` 结束。合同模式另发送 `loopharbor.contract_result` 自定义事件，包含报告和风险列表。Worker 仍通过 Celery 异步执行，模型不是逐 token 流式生成，回答在完成后一次性发送。断开流不会取消后台任务；可用 `runId` 通过原任务接口查询结果，流不支持恢复。
+
+此接口暂不支持客户端提供的工具、非空 `context`、非空 `state`、嵌套运行或中断恢复，提交时会明确拒绝；工具仍由后端管理。仅支持纯文本输入，不支持多模态。接口没有鉴权，遵守上文的本机使用限制。
+
 合同审查也支持多轮，首次使用 `contract`：
 
 ```bash

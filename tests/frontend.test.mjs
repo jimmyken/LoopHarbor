@@ -1,15 +1,26 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { TextDecoder, TextEncoder } from "node:util";
 import { JSDOM } from "jsdom";
 
 const html = await readFile("app/static/index.html", "utf8");
 const renderer = await readFile("app/static/vendor/markdown.js", "utf8");
 const app = await readFile("app/static/app.js", "utf8");
 
+function eventStream(text) {
+  const data = new TextEncoder().encode(text);
+  let index = 0;
+  return { ok: true, body: { getReader: () => ({ read: async () => (
+    index++ === 0 ? { value: data.slice(0, 17), done: false }
+      : index === 2 ? { value: data.slice(17), done: false } : { done: true }
+  ) }) } };
+}
+
 async function workspace() {
   const dom = new JSDOM(html, { url: "http://localhost/", runScripts: "outside-only" });
   const { window } = dom;
+  window.TextDecoder = TextDecoder;
   const task = {
     task_id: "task-1", sequence_no: 1, status: "SUCCESS", progress: 100,
     input_text: "用户输入", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
@@ -25,7 +36,9 @@ async function workspace() {
   };
   window.localStorage.setItem("agent.activeThread", "test");
   window.HTMLElement.prototype.scrollIntoView = () => {};
-  window.fetch = async (path) => ({
+  window.fetch = async (path) => path === "/ag-ui"
+    ? eventStream('data: {"type":"RUN_STARTED"}\n\ndata: {"type":"RUN_FINISHED"}\n\n')
+    : ({
     ok: true,
     json: async () => JSON.parse(JSON.stringify(path === "/health" ? { status: "ok" }
       : path === "/sessions" ? [{ thread_id: "test", mode: "chat", first_message: "用户输入" }]
@@ -47,17 +60,36 @@ test("task decomposition is opt-in and sent with each request", async (t) => {
   let submitted;
   const originalFetch = window.fetch;
   window.fetch = async (path, options) => {
-    if (path === "/tasks") {
+    if (path === "/ag-ui") {
       submitted = JSON.parse(options.body);
-      return { ok: true, json: async () => ({ thread_id: "test" }) };
+      return eventStream(
+        'data: {"type":"RUN_STARTED"}\n\ndata: {"type":"RUN_FINISHED"}\n\n',
+      );
     }
     return originalFetch(path, options);
   };
   doc.querySelector("#message").value = "复杂问题";
   doc.querySelector("#composer").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(submitted.auto_split, true);
-  assert.equal(submitted.thread_id, "test");
+  assert.equal(submitted.forwardedProps.auto_split, true);
+  assert.equal(submitted.threadId, "test");
+  assert.equal(submitted.messages[0].content, "复杂问题");
+  assert.ok(submitted.runId);
+});
+
+test("AG-UI run errors are displayed", async (t) => {
+  const { dom, window } = await workspace();
+  t.after(() => dom.window.close());
+  const originalFetch = window.fetch;
+  window.fetch = async (path, options) => path === "/ag-ui"
+    ? eventStream('data: {"type":"RUN_STARTED"}\n\ndata: {"type":"RUN_ERROR","message":"模型失败"}\n\n')
+    : originalFetch(path, options);
+  const doc = window.document;
+  doc.querySelector("#message").value = "问题";
+  doc.querySelector("#composer").requestSubmit();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.match(doc.querySelector("#notice").textContent, /模型失败/);
+  assert.equal(doc.querySelector("#send").disabled, false);
 });
 
 test("renders Markdown and formulas without executing HTML or unsafe links", async (t) => {

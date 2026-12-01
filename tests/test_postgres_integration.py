@@ -72,6 +72,42 @@ class PostgresSessionTests(unittest.TestCase):
         with self.assertRaises(db.SessionModeMismatch):
             db.create_task("c", "session", "文本", "contract", new_session=False)
 
+    def test_agui_creates_or_reuses_session_atomically(self):
+        def create(index):
+            db.create_task(str(index), "agui", "文本", "chat", new_session=True, ensure_session=True)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            list(executor.map(create, range(2)))
+        session = db.get_session("agui")
+        self.assertEqual([task["sequence_no"] for task in session["tasks"]], [1, 2])
+        with self.assertRaises(db.SessionModeMismatch):
+            db.create_task("other", "agui", "文本", "contract", new_session=True, ensure_session=True)
+
+    def test_agui_runs_two_turns_with_persisted_history(self):
+        requests = []
+
+        def fake_model(messages, *, tools=False):
+            requests.append(messages)
+            return {"content": "回答"}
+
+        def run_now(*, args, task_id):
+            self.assertEqual(task_id, args[0])
+            tasks.run_contract_agent.run(*args)
+
+        with patch("app.agent.call_model", side_effect=fake_model), \
+             patch("app.main.run_contract_agent.apply_async", side_effect=run_now):
+            client = TestClient(api)
+            for run_id, content in (("run-1", "第一轮"), ("run-2", "第二轮")):
+                response = client.post("/ag-ui", json={
+                    "threadId": "thread", "runId": run_id,
+                    "messages": [{"id": run_id, "role": "user", "content": content}],
+                })
+                self.assertEqual(response.status_code, 200)
+                events = [json.loads(frame[6:]) for frame in response.text.strip().split("\n\n")]
+                self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+            self.assertEqual([task["status"] for task in db.get_session("thread")["tasks"]],
+                             ["SUCCESS", "SUCCESS"])
+            self.assertTrue(any(message.get("content") == "第一轮" for message in requests[1]))
+
     def test_tool_events_and_session_history_are_persisted(self):
         db.create_task("a", "session", "请计算", "chat", new_session=True)
         calls = [

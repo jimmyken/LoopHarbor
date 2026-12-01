@@ -66,11 +66,15 @@ class SessionModeMismatch(Exception):
     pass
 
 
-def create_task(task_id: str, thread_id: str, input_text: str, mode: str, *, new_session: bool):
+def create_task(
+    task_id: str, thread_id: str, input_text: str, mode: str, *,
+    new_session: bool, ensure_session: bool = False,
+):
     with connect() as conn:
         if new_session:
             conn.execute(
-                "INSERT INTO agent_sessions (thread_id, mode) VALUES (%s, %s)",
+                "INSERT INTO agent_sessions (thread_id, mode) VALUES (%s, %s)"
+                + (" ON CONFLICT (thread_id) DO NOTHING" if ensure_session else ""),
                 (thread_id, mode),
             )
         session = conn.execute(
