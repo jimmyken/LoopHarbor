@@ -181,6 +181,14 @@ curl -N -X POST http://localhost:8000/ag-ui \
 
 此接口暂不支持客户端提供的工具、非空 `context`、非空 `state`、嵌套运行或中断恢复，提交时会明确拒绝；工具仍由后端管理。仅支持纯文本输入，不支持多模态。接口没有鉴权，遵守上文的本机使用限制。
 
+验证 AG-UI 接口契约：
+
+```bash
+python -m unittest discover -s tests -p 'test_ag_ui.py' -v
+```
+
+该程序验证 SSE 事件与标识、问答和合同结果、状态变化及保活、失败事件、请求校验、任务登记与投递。测试模拟数据库和队列，不需要启动服务或调用模型，**不能**证明真实 PostgreSQL、Redis、Worker 或模型端到端可用。多轮持久化可另用独立测试数据库运行 `TEST_DATABASE_URL='测试数据库连接串' python -m unittest discover -s tests -p 'test_postgres_integration.py' -v`；该测试会在指定数据库创建并删除隔离 schema，模型和队列仍为模拟。
+
 合同审查也支持多轮，首次使用 `contract`：
 
 ```bash
