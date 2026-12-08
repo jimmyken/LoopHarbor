@@ -56,7 +56,7 @@ TOOLS = [
 ]
 MAX_MODEL_STEPS = 8
 MAX_TOOL_CALLS_PER_STEP = 5
-MAX_SUBTASKS = 4
+MAX_CONCURRENT_SUBTASKS = 4
 SKILL_PATH = Path(__file__).parent / "skills" / "task-decomposition" / "SKILL.md"
 
 
@@ -178,7 +178,7 @@ def run_decomposition(messages: list[dict[str, Any]], *, task_id: str = "") -> s
     subtasks = plan.get("subtasks")
     if (
         not isinstance(subtasks, list)
-        or (len(subtasks) != 0 and not 2 <= len(subtasks) <= MAX_SUBTASKS)
+        or len(subtasks) == 1
         or any(not isinstance(item, str) or not item.strip() or len(item) > 2000 for item in subtasks)
     ):
         raise RuntimeError("任务拆分 Skill 返回的子任务格式无效")
@@ -197,7 +197,7 @@ def run_decomposition(messages: list[dict[str, Any]], *, task_id: str = "") -> s
         ]
         return model_loop(subtask_messages, task_id=task_id)
 
-    with ThreadPoolExecutor(max_workers=MAX_SUBTASKS) as executor:
+    with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_SUBTASKS) as executor:
         futures = [executor.submit(execute_subtask, subtask) for subtask in subtasks]
         results = [future.result() for future in futures]
 

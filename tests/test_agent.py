@@ -246,11 +246,33 @@ class AgentGraphTests(unittest.TestCase):
             self.assertEqual(run_decomposition(messages, task_id="t"), "你好")
         loop.assert_called_once_with(messages, task_id="t")
 
+    def test_decomposition_summarizes_more_than_four_subtasks(self):
+        messages = [{"role": "user", "content": "综合分析"}]
+        subtasks = [f"分析{i}" for i in range(9)]
+        results = []
+
+        def fake_loop(loop_messages, *, task_id=""):
+            if loop_messages[0]["content"].startswith("你是子任务助手"):
+                payload = json.loads(loop_messages[-1]["content"])
+                self.assertEqual(payload["context"], messages)
+                self.assertEqual(task_id, "split-many")
+                return "结果：" + payload["subtask"]
+            results.append(loop_messages[-1]["content"])
+            return "汇总结果"
+
+        with patch("app.agent.call_model", return_value={"content": json.dumps({"subtasks": subtasks})}), \
+             patch("app.agent.model_loop", side_effect=fake_loop):
+            self.assertEqual(run_decomposition(messages, task_id="split-many"), "汇总结果")
+
+        self.assertEqual(len(results), 1)
+        for subtask in subtasks:
+            self.assertIn("结果：" + subtask, results[0])
+
     def test_decomposition_rejects_invalid_plans(self):
         messages = [{"role": "system", "content": "规则"}, {"role": "user", "content": "问题"}]
         for content in (
             'not json', '{"subtasks":["单个"]}', '{"subtasks":["a", ""]}', '{"subtasks":[1,2]}',
-            json.dumps({"subtasks": ["a"] * 5}), json.dumps({"subtasks": ["a" * 2001, "b"]}),
+            json.dumps({"subtasks": ["a" * 2001, "b"]}),
         ):
             with self.subTest(content=content), \
                  patch("app.agent.call_model", return_value={"content": content}), \
